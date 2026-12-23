@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mon équipe d'IA</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--txt:#14161a;--mut:#6b7280;--line:#e3e6ea;--acc:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0c0f;--card:#16181d;--txt:#f2f3f5;--mut:#9aa0aa;--line:#2a2e36}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.55 -apple-system,system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:20px 16px 60px}
+h1{font-size:26px;margin:8px 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0;overflow-wrap:anywhere}
+label{display:block;margin:10px 0 4px;font-size:14px}
+input:not([type=checkbox]),textarea,select{width:100%;padding:12px;font:inherit;color:var(--txt);background:var(--card);border:1px solid var(--line);border-radius:10px}
+textarea{min-height:110px;resize:vertical}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--txt);border-radius:10px;padding:11px 14px;cursor:pointer}
+button.main{width:100%;background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600;margin-top:10px}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px;margin-top:8px}.row button{flex:1;font-size:14px}
+.mut{color:var(--mut);font-size:13px}
+a{color:var(--acc)}
+pre{background:var(--bg);padding:10px;border-radius:8px;overflow-x:auto;overflow-wrap:normal}
+.txt{white-space:pre-wrap}
+summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body>
+<main>
+<h1>Mon équipe d'IA</h1>
+
+<details class="card" id="settings">
+<summary>Réglages (clés gratuites)</summary>
+<p class="mut">Une seule clé suffit, trois donnent plus de demandes. N'active aucun paiement sur ces comptes. Ne mets jamais une clé dans le code sur GitHub.</p>
+<label>Google Gemini · <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">créer la clé</a></label>
+<input type="password" id="k-gemini" autocomplete="off">
+<label>Groq · <a href="https://console.groq.com/keys" target="_blank" rel="noopener">créer la clé</a></label>
+<input type="password" id="k-groq" autocomplete="off">
+<label>OpenRouter · <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">créer la clé</a></label>
+<input type="password" id="k-openrouter" autocomplete="off">
+<label><input type="checkbox" id="remember" checked> Mémoriser les clés sur cet appareil</label>
+<button class="main" id="save">Enregistrer</button>
+<p class="mut" id="status"></p>
+</details>
+
+<textarea id="q" placeholder="Pose ta question…"></textarea>
+<label>Mode</label>
+<select id="mode">
+<option value="one">Économique : la meilleure IA disponible</option>
+<option value="team">Équipe : 3 IA + synthèse (environ 4 demandes)</option>
+</select>
+<button class="main" id="ask">Demander</button>
+<div class="row">
+<button data-ext="https://chatgpt.com/">Demander à ChatGPT</button>
+<button data-ext="https://claude.ai/new">Demander à Claude</button>
+</div>
+<p class="mut" id="info">Ces deux boutons copient ta question : colle-la sur la page qui s'ouvre.</p>
+<div id="out"></div>
+<button id="reset" hidden>Nouvelle conversation</button>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const PROVIDERS = ['gemini','groq','openrouter'];
+const NAMES = {gemini:'Google', groq:'Groq', openrouter:'OpenRouter'};
+const store = {
+  get(k){try{return localStorage.getItem(k)}catch(e){return null}},
+  set(k,v){try{localStorage.setItem(k,v)}catch(e){}},
+  del(k){try{localStorage.removeItem(k)}catch(e){}}
+};
+let keys = {}, models = [], history = [], cooldown = {};
+
+PROVIDERS.forEach(p => { $('k-'+p).value = store.get('k-'+p) || (p==='openrouter' ? store.get('openrouter_key') || '' : ''); });
+
+async function http(url, opts={}, ms=45000){
+  const c = new AbortController(), t = setTimeout(()=>c.abort(), ms);
+  try{
+    const r = await fetch(url, {...opts, signal:c.signal});
+    const data = await r.json().catch(()=>({}));
+    if(!r.ok){
+      const e = new Error(data.error?.message || 'Erreur ' + r.status);
+      e.status = r.status; throw e;
+    }
+    return data;
+  } finally { clearTimeout(t); }
+}
+
+const LIST = {
+  async gemini(k){
+    const d = await http('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {headers:{'x-goog-api-key':k}});
+    return (d.models||[])
+      .filter(m => (m.supportedGenerationMethods||[]).includes('generateContent'))
+      .map(m => m.name.replace('models/',''))
+      .filter(id => /flash|helium|hydrogen|gemma/i.test(id) && !/tts|image|live|audio|embed|robotics|computer|transl/i.test(id));
+  },
+  async groq(k){
+    const d = await http('https://api.groq.com/openai/v1/models', {headers:{Authorization:'Bearer '+k}});
+    return (d.data||[]).map(m=>m.id).filter(id => /gpt-oss|qwen/i.test(id) && !/guard/i.test(id));
+  },
+  async openrouter(k){
+    await http('https://openrouter.ai/api/v1/key', {headers:{Authorization:'Bearer '+k}});
+    const d = await http('https://openrouter.ai/api/v1/models');
+    return (d.data||[])
+      .filter(m => m.id.endsWith(':free') && +m.pricing?.prompt===0 && +m.pricing?.completion===0)
+      .filter(m => (m.architecture?.output_modalities||['text']).join()==='text' && !/guard|safety/i.test(m.id))
+      .map(m=>m.id);
+  }
+};
+
+async function loadModels(){
+  keys = {}; models = [];
+  const remember = $('remember').checked;
+  PROVIDERS.forEach(p => {
+    const v = $('k-'+p).value.trim();
+    if(v) keys[p] = v;
+    if(v && remember) store.set('k-'+p, v); else store.del('k-'+p);
+  });
+  if(!remember) store.del('openrouter_key');
+  if(!Object.keys(keys).length){ $('status').textContent='Ajoute au moins une clé.'; $('settings').open=true; return; }
+  $('status').textContent = 'Chargement des IA…';
+  const report = await Promise.all(Object.keys(keys).map(async p => {
+    try{
+      const ids = await LIST[p](keys[p]);
+      ids.forEach(id => models.push({p, id}));
+      return `${NAMES[p]} : ${ids.length} IA`;
+    }catch(e){ return `${NAMES[p]} : ⚠️ ${e.message}`; }
+  }));
+  $('status').textContent = report.join(' · ');
+}
+
+/* Choix automatique : règles simples sur le texte, sans dépenser de demande */
+function topic(q){
+  if(/\b(code|script|html|css|javascript|python|bug|fonction|programme|sql|site web|yaml)\b|```/i.test(q)) return 'code';
+  if(/calcul|équation|math|pourcentage|résou|probabilit|surface|\d\s*[+*\/^=]\s*\d/i.test(q)) return 'maths';
+  if(/tradui|translate|en anglais|en espagnol|en portugais/i.test(q)) return 'traduction';
+  if(/écris|rédige|lettre|mail|message|résume|corrige|histoire|poème/i.test(q)) return 'rédaction';
+  if(/pourquoi|compare|analyse|explique|stratégie|conseil/i.test(q) || q.length>400) return 'raisonnement';
+  return 'général';
+}
+const PREF = {
+  code:        [/coder|code|devstral/i, /gpt-oss-120b/i, /helium/i, /hydrogen/i, /qwen/i, /deepseek|glm|kimi/i],
+  maths:       [/helium/i, /hydrogen/i, /gpt-oss-120b/i, /reason|think|r1|deepseek/i, /qwen/i],
+  traduction:  [/flash/i, /gemma/i, /mistral/i, /qwen/i],
+  'rédaction': [/helium/i, /flash/i, /mistral/i, /llama|gemma/i, /gpt-oss-120b/i],
+  raisonnement:[/helium/i, /hydrogen/i, /gpt-oss-120b/i, /super|ultra|deepseek|glm|kimi/i, /qwen/i],
+  'général':   [/flash(?!.*lite)/i, /helium/i, /gpt-oss/i, /flash/i, /llama|qwen|gemma/i]
+};
+function ranked(t){
+  const score = m => {
+    const i = PREF[t].findIndex(r => r.test(m.id));
+    let s = i<0 ? 0 : 100 - i*10;
+    if(/nano|mini|lite|small|\b[1-9]b\b|20b/i.test(m.id)) s -= 15;
+    return s;
+  };
+  return models.filter(m => (cooldown[m.p+m.id]||0) < Date.now()).sort((a,b)=>score(b)-score(a));
+}
+
+async function call(m, msgs){
+  const k = keys[m.p]; let text;
+  if(m.p==='gemini'){
+    const d = await http(`https://generativelanguage.googleapis.com/v1beta/models/${m.id}:generateContent`, {
+      method:'POST', headers:{'x-goog-api-key':k,'Content-Type':'application/json'},
+      body:JSON.stringify({contents:msgs.map(x=>({role:x.role==='assistant'?'model':'user', parts:[{text:x.content}]}))})
+    });
+    text = d.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('');
+  } else {
+    const url = m.p==='groq' ? 'https://api.groq.com/openai/v1/chat/completions' : 'https://openrouter.ai/api/v1/chat/completions';
+    const d = await http(url, {
+      method:'POST', headers:{Authorization:'Bearer '+k,'Content-Type':'application/json'},
+      body:JSON.stringify({model:m.id, messages:msgs})
+    });
+    text = d.choices?.[0]?.message?.content;
+  }
+  if(!text) throw new Error('Réponse vide');
+  return text.replace(/<think>[\s\S]*?<\/think>/g,'').trim();
+}
+
+/* Essaie les IA dans l'ordre jusqu'à ce qu'une réponde */
+async function firstAnswer(list, msgs, used){
+  let last = 'aucune IA disponible, réessaie plus tard', tries = 0;
+  for(const m of list){
+    if(used.has(m.p+m.id) || (cooldown[m.p+m.id]||0) > Date.now()) continue;
+    if(++tries > 8) break;
+    used.add(m.p+m.id);
+    try{ return {m, text: await call(m, msgs)}; }
+    catch(e){
+      last = e.message;
+      cooldown[m.p+m.id] = Date.now() + (/per.day|per-day|daily/i.test(last) ? 3600000 : 60000);
+    }
+  }
+  throw new Error(last);
+}
+
+function card(title, text){
+  const c = document.createElement('div'); c.className='card';
+  const h = document.createElement('div'); h.className='mut'; h.textContent=title; c.append(h);
+  text.split(/```[\w-]*\n?/).forEach((part,i)=>{
+    const el = document.createElement(i%2 ? 'pre' : 'div');
+    if(!(i%2)) el.className='txt';
+    el.textContent = i%2 ? part : part.replace(/\*\*(.+?)\*\*/g,'$1').replace(/^#+ /gm,'').trim();
+    if(el.textContent) c.append(el);
+  });
+  const b = document.createElement('button'); b.textContent='Copier';
+  b.onclick = async()=>{ try{ await navigator.clipboard.writeText(text); b.textContent='Copié ✓'; }catch(e){ b.textContent='Copie impossible'; } };
+  c.append(b); return c;
+}
+const label = m => `${NAMES[m.p]} · ${m.id}`;
+
+$('ask').onclick = async () => {
+  const q = $('q').value.trim(); if(!q) return;
+  const out = $('out'); out.textContent='';
+  if(/(image|photo|dessin)\b/i.test(q) && /\b(fai[st]|crée|génère|dessine)/i.test(q)){
+    out.append(card('Images', "Ce site répond en texte seulement. Pour une image, utilise « Demander à ChatGPT ».")); return;
+  }
+  $('ask').disabled = true;
+  try{
+    if(!models.length) await loadModels();
+    if(!models.length) throw new Error('aucune IA chargée, vérifie les réglages');
+    const t = topic(q), msgs = [...history, {role:'user', content:q}], used = new Set();
+    const wait = card('Question de type ' + t, 'Réflexion en cours…'); out.append(wait);
+    let answer;
+    if($('mode').value==='one'){
+      const r = await firstAnswer(ranked(t), msgs, used);
+      answer = r.text; wait.replaceWith(card(label(r.m), r.text));
+    } else {
+      const list = ranked(t);
+      /* chaque membre commence par un fournisseur différent */
+      const results = await Promise.allSettled(Object.keys(keys).concat(Object.keys(keys), Object.keys(keys)).slice(0,3)
+        .map(p => firstAnswer([...list.filter(m=>m.p===p), ...list.filter(m=>m.p!==p)], msgs, used)));
+      const ok = results.filter(r=>r.status==='fulfilled').map(r=>r.value);
+      if(!ok.length) throw results[0].reason;
+      const prompt = `Question : ${q}\n\n` + ok.map((r,i)=>`Réponse ${i+1} :\n${r.text}`).join('\n\n') +
+        '\n\nDonne en français la meilleure réponse finale. Corrige les erreurs et signale les désaccords.';
+      let final = ok[0];
+      if(ok.length>1){
+        try{ final = await firstAnswer(ranked(t), [...history, {role:'user', content:prompt}], new Set()); }catch(e){}
+      }
+      answer = final.text;
+      wait.replaceWith(card('Synthèse · ' + label(final.m), final.text));
+      ok.forEach(r => { const d=document.createElement('details'), s=document.createElement('summary'); d.className='card'; s.textContent=label(r.m); d.append(s, card('', r.text)); out.append(d); });
+    }
+    history = [...msgs, {role:'assistant', content:answer}].slice(-8);
+    $('reset').hidden = false; $('q').value='';
+  }catch(e){ out.textContent=''; out.append(card('⚠️ Problème', e.message)); }
+  finally{ $('ask').disabled = false; }
+};
+
+document.querySelectorAll('[data-ext]').forEach(b => b.onclick = () => {
+  const q = $('q').value.trim();
+  if(q && navigator.clipboard) navigator.clipboard.writeText(q).catch(()=>{ $('info').textContent='Copie impossible : copie ta question à la main.'; });
+  window.open(b.dataset.ext, '_blank', 'noopener');
+});
+$('save').onclick = loadModels;
+$('reset').onclick = () => { history=[]; $('out').textContent=''; $('reset').hidden=true; };
+if(PROVIDERS.some(p=>$('k-'+p).value)) loadModels(); else $('settings').open = true;
+</script>
+</body>
+</html>
