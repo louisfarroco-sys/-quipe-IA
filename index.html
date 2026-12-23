@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mon équipe d'IA</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;max-width:680px;margin:auto;padding:16px;line-height:1.5}
+h1{font-size:1.4rem}
+input,select,textarea,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin:4px 0 10px;border-radius:10px;border:1px solid #8886}
+button{background:#2563eb;color:#fff;border:0;font-weight:600}
+button:disabled{opacity:.5}
+.box{border:1px solid #8886;border-radius:12px;padding:12px;margin:12px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.box b{display:block;margin-bottom:6px}
+label{font-size:.9rem}
+#keep{width:auto}
+</style>
+</head>
+<body>
+<h1>Mon équipe d'IA</h1>
+<details id="cfg" open>
+<summary>Réglages</summary>
+<label>Clé OpenRouter<input id="key" type="password" autocomplete="off" placeholder="sk-or-..."></label>
+<label><input id="keep" type="checkbox"> Mémoriser la clé sur ce téléphone</label><br>
+<label>IA 1 (fait aussi la synthèse)<select id="m0"></select></label>
+<label>IA 2<select id="m1"></select></label>
+<label>IA 3<select id="m2"></select></label>
+</details>
+<label>Ta question<textarea id="q" rows="4"></textarea></label>
+<button id="go" disabled>Demander à l'équipe</button>
+<div id="status" role="status">Chargement des IA gratuites…</div>
+<div id="out"></div>
+<script>
+const API = "https://openrouter.ai/api/v1";
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){try{return localStorage.getItem(k)}catch(e){return null}},
+  set(k,v){try{localStorage.setItem(k,v)}catch(e){}},
+  del(k){try{localStorage.removeItem(k)}catch(e){}}
+};
+if(store.get("key")){$("key").value=store.get("key");$("keep").checked=true;$("cfg").open=false}
+
+async function loadModels(){
+  try{
+    const r = await fetch(API+"/models");
+    const free = (await r.json()).data.filter(m=>m.id.endsWith(":free") &&
+      (!m.architecture?.output_modalities || m.architecture.output_modalities.includes("text")));
+    if(!free.length) throw new Error("aucun modèle gratuit trouvé");
+    [0,1,2].forEach(i=>{
+      const s=$("m"+i);
+      free.forEach(m=>s.add(new Option(m.name,m.id)));
+      const saved=store.get("m"+i);
+      s.value = free.some(m=>m.id===saved) ? saved : free[i%free.length].id;
+    });
+    $("go").disabled=false; $("status").textContent="";
+  }catch(e){$("status").textContent="Impossible de charger les IA : "+e.message}
+}
+
+async function ask(model,content){
+  const r = await fetch(API+"/chat/completions",{method:"POST",
+    headers:{Authorization:"Bearer "+$("key").value.trim(),"Content-Type":"application/json"},
+    body:JSON.stringify({model,messages:[{role:"user",content}]})});
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok || d.error){
+    const code=d.error?.code||r.status;
+    if(code==401) throw new Error("clé refusée, vérifie-la dans les réglages");
+    if(code==429) throw new Error("limite gratuite atteinte ou IA saturée, réessaie ou change d'IA");
+    throw new Error(d.error?.message||"erreur "+code);
+  }
+  const text=d.choices?.[0]?.message?.content;
+  if(!text) throw new Error("réponse vide");
+  return text;
+}
+
+function box(title,text){
+  const d=document.createElement("div"); d.className="box";
+  const b=document.createElement("b"); b.textContent=title;
+  const s=document.createElement("span"); s.textContent=text;
+  d.append(b,s); $("out").append(d); return s;
+}
+
+$("go").onclick=async()=>{
+  const q=$("q").value.trim();
+  if(!$("key").value.trim()){$("cfg").open=true;$("status").textContent="Ajoute ta clé.";return}
+  if(!q){$("status").textContent="Écris une question.";return}
+  $("keep").checked ? store.set("key",$("key").value.trim()) : store.del("key");
+  [0,1,2].forEach(i=>store.set("m"+i,$("m"+i).value));
+  $("go").disabled=true; $("out").textContent=""; $("status").textContent="Les IA réfléchissent…";
+  const answers = await Promise.all([0,1,2].map(async i=>{
+    const s=$("m"+i), span=box(s.selectedOptions[0].text,"…");
+    try{const a=await ask(s.value,q); span.textContent=a; return a}
+    catch(e){span.textContent="⚠️ "+e.message; return null}
+  }));
+  const ok=answers.filter(Boolean);
+  if(ok.length>1){
+    const span=box("✅ Synthèse","…"); $("out").prepend(span.parentNode);
+    try{
+      span.textContent=await ask($("m0").value,
+        "Question :\n"+q+"\n\nVoici plusieurs réponses d'assistants. Compare-les, corrige les erreurs, signale les désaccords ou incertitudes, puis donne la meilleure réponse en français.\n\n"+
+        ok.map((a,i)=>"--- Réponse "+(i+1)+" ---\n"+a).join("\n\n"));
+    }catch(e){span.textContent="⚠️ "+e.message}
+  }
+  $("status").textContent=""; $("go").disabled=false;
+};
+loadModels();
+</script>
+</body>
+</html>
